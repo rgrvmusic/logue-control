@@ -11,7 +11,7 @@ import {
     deviceName,
     hex,
 } from './vendor/logue.js';
-import { requestWebMidi, webMidiAccess } from './vendor/webmidi.js';
+import { requestWebMidi, webMidiAccess } from './vendor/webmidi.js?v=2';
 
 const GROUPS = [
     { title: 'Audio Input', ids: [0, 1, 2, 3] },
@@ -70,36 +70,66 @@ function setConnection(on, text) {
     connectionText.textContent = text;
 }
 
-/* Group browser MIDI ports the way logue.js does: one name per device. */
-function listMkiiDevices(access) {
-    const { outputs, inputs } = access.ports();
-    const names = new Set();
-    for (const output of outputs) names.add(deviceName(output));
-    for (const input of inputs) names.add(deviceName(input));
-    const withBoth = [];
-    for (const name of names) {
-        const hasOut = outputs.some((o) => deviceName(o) === name);
-        const hasIn = inputs.some((i) => deviceName(i) === name);
-        if (hasOut && hasIn) withBoth.push(name);
-    }
-    /* Only NTS-1 mkII names are offered, so the original NTS-1 and other
-     * KORG devices never receive a request from this page. */
-    return withBoth.filter((name) => /mkII/i.test(name));
+function setMeta(text, cls) {
+    deviceMeta.textContent = text;
+    deviceMeta.className = 'status-item' + (cls ? ' ' + cls : '');
 }
 
-/* A Logue transport that exposes only the chosen device's ports. */
+/* A browser can name the two NTS-1 mkII USB MIDI ports differently, for
+ * example "NTS-1 digital kit mkII MIDI 1" and "... MIDI 2", or group them
+ * with a colon. Put every mkII port under one label so all output/input
+ * pairs can be tried. Ports of other devices never match "mkII". */
+function mkiiLabel(port) {
+    const name = String((port && port.name) || '');
+    if (!/mkII/i.test(name)) return null;
+    const base = deviceName(port);
+    const label = base.replace(/\s+(?:MIDI|Port|IN|OUT|I\/O)\s*\d+\s*$/i, '').trim();
+    return label || base;
+}
+
+function listMkiiDevices(access) {
+    const { outputs, inputs } = access.ports();
+    const labels = new Set();
+    for (const output of outputs) {
+        const label = mkiiLabel(output);
+        if (label) labels.add(label);
+    }
+    for (const input of inputs) {
+        const label = mkiiLabel(input);
+        if (label) labels.add(label);
+    }
+    return [...labels].filter((label) =>
+        outputs.some((o) => mkiiLabel(o) === label) &&
+        inputs.some((i) => mkiiLabel(i) === label));
+}
+
+/* A Logue transport that exposes only the chosen NTS-1 mkII's ports. */
 function accessForDevice(name) {
     const full = webMidiAccess(midiAccess);
     return {
         ports() {
             const { outputs, inputs } = full.ports();
             return {
-                outputs: outputs.filter((o) => deviceName(o) === name),
-                inputs: inputs.filter((i) => deviceName(i) === name),
+                outputs: outputs.filter((o) => mkiiLabel(o) === name),
+                inputs: inputs.filter((i) => mkiiLabel(i) === name),
             };
         },
         onchange(handler) {
-            return full.onchange(handler);
+            /* A browser can raise statechange when an input port is opened or
+             * closed by the probe itself; that is not a device change. Only
+             * forward an event when the port list really changed. */
+            const snapshot = () => {
+                const { outputs, inputs } = full.ports();
+                return outputs.map((o) => 'o:' + o.id).join(',') + '|' +
+                    inputs.map((i) => 'i:' + i.id).join(',');
+            };
+            let last = snapshot();
+            return full.onchange(() => {
+                const now = snapshot();
+                if (now === last) return;
+                last = now;
+                handler();
+            });
         },
     };
 }
@@ -133,6 +163,7 @@ function refreshDevices() {
 function status(kind, found) {
     if (kind === 'looking') {
         setConnection(false, 'Looking…');
+        setMeta('Looking for the NTS-1 mkII…');
     } else if (kind === 'ports-changed') {
         log('MIDI ports changed.');
         refreshDevices();
@@ -140,14 +171,13 @@ function status(kind, found) {
             logue = null;
             selectedName = null;
             setConnection(false, 'Disconnected');
-            deviceMeta.textContent = 'Device removed. Press Connect MIDI again.';
+            setMeta('Device removed. Press Connect MIDI again.');
             updateControls();
         }
     } else if (kind === 'found') {
         setConnection(true, 'Connected');
-        deviceMeta.textContent = selectedName + ' · family ' + hex(found.family, 2) +
-            ' · SDK ' + found.major + '.' + found.minor;
-        deviceMeta.className = 'status-item connected';
+        setMeta(selectedName + ' · family ' + hex(found.family, 2) +
+            ' · SDK ' + found.major + '.' + found.minor, 'connected');
     } else if (kind === 'none') {
         setConnection(false, 'Disconnected');
     }
@@ -162,7 +192,9 @@ async function useDevice(name) {
     selectedName = name;
     channel = null;
     loadedValues = null;
+    let ready = false;
     setBusy(true);
+    setMeta('Connecting to ' + name + '…');
     try {
         logue = new Logue({
             access: accessForDevice(name),
@@ -172,37 +204,59 @@ async function useDevice(name) {
         const found = await logue.findDevice();
         if (!found || logue.family !== 0x73) {
             log('That port did not answer as an NTS-1 mkII (family 0x73).', 'err');
+            setMeta('The NTS-1 mkII did not answer SysEx. Check the USB cable, the device power, and that SysEx permission is allowed.');
             logue = null;
             setConnection(false, 'Disconnected');
         } else {
             setConnection(true, 'Connected');
-            log('Ready on ' + name + '. Press "Read from device".', 'ok');
+            ready = true;
         }
     } catch (e) {
         log((e.code ? e.code + ': ' : '') + e.message, 'err');
+        setMeta(e.message);
         logue = null;
         setConnection(false, 'Disconnected');
     } finally {
         setBusy(false);
         updateControls();
     }
+    /* Always read the settings straight after a successful connect. */
+    if (ready) await readGlobals();
 }
 
 async function connect() {
     connectBtn.disabled = true;
+    setConnection(false, 'Connecting…');
+    setMeta('Requesting MIDI access with SysEx…');
+    log('Requesting Web MIDI access with SysEx…');
     try {
         midiAccess = await requestWebMidi({ sysex: true });
         log('MIDI access granted. ' + midiAccess.outputs.size + ' output(s), ' +
             midiAccess.inputs.size + ' input(s).');
+        const outNames = Array.from(midiAccess.outputs.values(), (p) => p.name);
+        const inNames = Array.from(midiAccess.inputs.values(), (p) => p.name);
+        log('Ports: out=[' + outNames.join(', ') + '] in=[' + inNames.join(', ') + ']');
+        if (midiAccess.sysexEnabled === false) {
+            const msg = 'MIDI was granted, but SysEx is disabled or not permitted by this browser. ' +
+                'Allow SysEx (Chrome/Edge usually prompt) and press Connect MIDI again.';
+            log(msg, 'err');
+            setMeta(msg);
+            setConnection(false, 'No SysEx');
+            return;
+        }
         refreshDevices();
         if (!midiDevices.length) {
             log('No NTS-1 mkII MIDI port found. Only NTS-1 mkII devices are supported and offered.', 'err');
-            deviceMeta.textContent = 'No NTS-1 mkII found. Connect an NTS-1 mkII and press Connect MIDI again.';
+            setMeta('No NTS-1 mkII found. Connect an NTS-1 mkII and press Connect MIDI again.');
+            setConnection(false, 'Disconnected');
             return;
         }
         await useDevice(deviceSelect.value);
     } catch (e) {
-        log((e.code ? e.code + ': ' : '') + e.message, 'err');
+        const message = e.message || String(e);
+        log(message, 'err');
+        setMeta(message);
+        setConnection(false, 'Disconnected');
     } finally {
         connectBtn.disabled = false;
     }

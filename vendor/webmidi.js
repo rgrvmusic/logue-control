@@ -30,20 +30,28 @@ class Input {
 export function webMidiAccess(midi) {
   const cache = new Map();
 
-  const wrap = (port, make) => {
-    let wrapper = cache.get(port.id);
-    if (!wrapper) cache.set(port.id, wrapper = make(port));
+  /* Key by direction as well as id: a browser can give an output and its
+   * matching input the same id (Firefox does). Sharing one wrapper would make
+   * the input entry an Output object, so assigning onmidimessage would never
+   * reach the real MIDIInput. */
+  const wrap = (port, role, make) => {
+    const key = role + ':' + port.id;
+    let wrapper = cache.get(key);
+    if (!wrapper) cache.set(key, wrapper = make(port));
     wrapper.port = port;
     return wrapper;
   };
 
   return {
     ports() {
-      const outputs = Array.from(midi.outputs.values(), (port) => wrap(port, (p) => new Output(p)));
-      const inputs = Array.from(midi.inputs.values(), (port) => wrap(port, (p) => new Input(p)));
+      const outputs = Array.from(midi.outputs.values(), (port) => wrap(port, 'out', (p) => new Output(p)));
+      const inputs = Array.from(midi.inputs.values(), (port) => wrap(port, 'in', (p) => new Input(p)));
       /* ports that have gone leave nothing behind but their wrapper */
-      const live = new Set([...outputs, ...inputs].map((wrapper) => wrapper.id));
-      for (const id of cache.keys()) if (!live.has(id)) cache.delete(id);
+      const live = new Set([
+        ...outputs.map((wrapper) => 'out:' + wrapper.id),
+        ...inputs.map((wrapper) => 'in:' + wrapper.id),
+      ]);
+      for (const key of cache.keys()) if (!live.has(key)) cache.delete(key);
       return { outputs, inputs };
     },
     onchange(handler) {
